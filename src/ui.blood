@@ -1,0 +1,488 @@
+/// Rendering for the hnw terminal interface.
+namespace hnw
+
+fn min_u16(a: u16, b: u16) -> u16 { if a < b { a } else { b } }
+
+fn sub_sat_u16(a: u16, b: u16) -> u16 { if a > b { a - b } else { 0u16 } }
+
+pub fn draw(app: App, now_ns: i64, mut v: tui.View<u8>) {
+    v.col(width: .Fill, height: .Fill, background: paper()) { v =>
+        draw_header(app, mut v)
+        match app.section {
+            Section.Sites => draw_sites(app, now_ns, mut v),
+            Section.Drives => draw_drives(app, now_ns, mut v),
+            Section.Account => draw_account(app, mut v),
+        }
+        draw_status(app, mut v)
+        if app.show_help {
+            draw_help(app, mut v)
+        }
+        match app.prompt.clone() {
+            .Some(prompt) => draw_prompt(app, prompt, mut v),
+            .None => (),
+        }
+    }
+}
+
+fn draw_header(app: App, mut v: tui.View<u8>) {
+    v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1), background: paper()) { v =>
+        v.text("hnw", foreground: accent(), bold: true)
+        v.text("/ here.now", foreground: muted())
+        v.spacer(.Fill, .fixed(1))
+        for i in 0..SECTION_ALL.len {
+            let section = SECTION_ALL[i]
+            let active = section == app.section
+            if active {
+                v.text(section.label(), foreground: paper(), background: accent(), bold: true)
+            } else {
+                v.text(section.label(), foreground: muted())
+            }
+        }
+    }
+    v.divider(foreground: rule(), border: .Single)
+}
+
+fn draw_sites(app: App, now_ns: i64, mut v: tui.View<u8>) {
+    if app.width < 86u16 {
+        v.col(width: .Fill, height: .Fill) { v =>
+            v.col(width: .Fill, height: .percent(54), background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                draw_site_table_contents(app, now_ns, mut v)
+            }
+            v.col(width: .Fill, height: .percent(46), background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                draw_site_detail_contents(app, now_ns, mut v)
+            }
+        }
+    } else {
+        v.row(width: .Fill, height: .Fill) { v =>
+            v.col(width: .percent(58), height: .Fill, background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                draw_site_table_contents(app, now_ns, mut v)
+            }
+            v.col(width: .percent(42), height: .Fill, background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                draw_site_detail_contents(app, now_ns, mut v)
+            }
+        }
+    }
+}
+
+fn draw_site_table_contents(app: App, now_ns: i64, mut v: tui.View<u8>) {
+    let title = if app.selected_sites.is_empty() {
+        " Sites  ${app.sites.len()} "
+    } else {
+        " Sites  ${app.sites.len()} · ${app.selected_sites.len()} selected "
+    }
+    v.text(title, foreground: muted())
+    let page: u64 = if app.height > 8u16 { app.height.to_u64() - 8u64 } else { 1u64 }
+    let selected_index: u64 = match app.site_selected { .Some(i) => i, .None => 0 }
+    let offset: u32 = if selected_index >= page { (selected_index + 1u64 - page).to_u32() } else { 0u32 }
+    v.scroll("site-table", width: .Fill, height: .Fill, offset_y: offset, scrollbar: true) { v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("", width: .fixed(2), foreground: muted(), bold: true)
+            v.text("NAME / SLUG", width: .Fill, foreground: muted(), bold: true)
+            v.text("STATUS", width: .fixed(11), foreground: muted(), bold: true)
+            v.text("UPDATED", width: .fixed(13), foreground: muted(), bold: true)
+        }
+        for i in 0..app.sites.len() {
+            let site = app.sites[i]
+            let selected = app.site_selected == .Some(i)
+            let row_bg = if selected { panel_active() } else { panel_color() }
+            let name_fg = if selected { ink() } else { ink() }
+            let status_text: str = match site.status.clone() {
+                .Some(s) => s,
+                .None => "—",
+            }
+            let status_fg = if status_text == "active" { success() } else { muted() }
+            let marker = if app.selected_sites.contains_str(site.slug) { "●" } else { "○" }
+            v.row(width: .Fill, height: .fixed(1), gap: 1, background: row_bg) { v =>
+                v.text(marker, width: .fixed(2), foreground: if selected { accent() } else { muted() })
+                v.text_untrusted(site.label(), width: .Fill, foreground: name_fg, bold: selected)
+                v.text_untrusted(status_text, width: .fixed(11), foreground: status_fg)
+                v.text(relative_time(site.updatedAt.clone(), now_ns), width: .fixed(13), foreground: muted())
+            }
+        }
+    }
+}
+
+fn draw_site_detail_contents(app: App, now_ns: i64, mut v: tui.View<u8>) {
+    match app.analytics.clone() {
+        .Some(analytics) => {
+            draw_analytics_contents(analytics, now_ns, mut v)
+            return
+        },
+        .None => (),
+    }
+    let selected_idx = app.selected_site_index()
+    let chosen: Option<Site> = match selected_idx {
+        .Some(i) => match app.site_detail.clone() {
+            .Some(detail) => if app.sites[i].slug == detail.slug {
+                .Some(detail)
+            } else {
+                .Some(app.sites[i].clone())
+            },
+            .None => .Some(app.sites[i].clone()),
+        },
+        .None => .None,
+    }
+    let .Some(site) = chosen else {
+        v.text("No Sites", foreground: muted(), bold: true)
+        v.text("Publish something, then press r.", foreground: muted(), width: .Fill, align: .Center)
+        return
+    }
+    v.text(" Detail ", foreground: muted())
+    v.text_untrusted(site.label(), foreground: accent(), bold: true)
+    v.text_untrusted(site.slug, foreground: muted())
+    v.text_untrusted(site.siteUrl, foreground: ink())
+    let status_text: str = match site.status.clone() { .Some(s) => s, .None => "unknown" }
+    v.text("status  ${status_text}", foreground: ink())
+    if site.displayDescription is .Some(description) {
+        v.text_untrusted(description, foreground: ink(), width: .Fill, wrap: true)
+    }
+    if site.currentVersionId is .Some(version) {
+        v.text("version  ${version}", foreground: muted())
+    }
+    if site.pendingVersionId is .Some(pending) {
+        v.text("pending  ${pending}", foreground: warning())
+    }
+    if site.expiresAt is .Some(expires) {
+        v.text("expires  ${expires}", foreground: warning())
+    }
+    v.text(" Files  ${site.manifest.len()} ", foreground: muted())
+    v.scroll("site-files", width: .Fill, height: .Fill, scrollbar: true) { v =>
+        for file in site.manifest {
+            let kind: str = match file.contentType.clone() { .Some(c) => c, .None => "" }
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text_untrusted(file.path, width: .Fill, foreground: ink())
+                v.text(human_size(file.size), width: .fixed(9), foreground: muted())
+                v.text_untrusted(kind, width: .fixed(16), foreground: muted())
+            }
+        }
+    }
+}
+
+fn right_u64(n: u64, width: u64) -> str {
+    let text = "${n}"
+    let out = ""
+    let pad = if text.len() < width { width - text.len() } else { 0 }
+    for _ in 0..pad { out.push(" ") }
+    out.push(text)
+    out
+}
+
+fn draw_analytics_contents(analytics: Analytics, now_ns: i64, mut v: tui.View<u8>) {
+    let _ = now_ns
+    v.text(" Analytics · Enter for files ", foreground: muted())
+    v.text("${analytics.range} analytics", foreground: accent(), bold: true)
+    let rv: u64 = match analytics.totals.rangeViews { .Some(x) => x, .None => 0 }
+    let rvis: u64 = match analytics.totals.rangeVisitors { .Some(x) => x, .None => 0 }
+    let all: u64 = match analytics.totals.allTimeViews { .Some(x) => x, .None => 0 }
+    v.text("${rv} views · ${rvis} visitors · ${all} all time", foreground: ink())
+    if analytics.lastEventAt is .Some(last) {
+        v.text("last event  ${last}", foreground: muted())
+    }
+    if analytics.topPaths.len() > 0 {
+        v.text(" ", foreground: ink())
+        v.text("Top paths", foreground: muted())
+        let n = if analytics.topPaths.len() > 8 { 8u64 } else { analytics.topPaths.len() }
+        for i in 0..n {
+            let item = analytics.topPaths[i]
+            let views: u64 = match item.views { .Some(x) => x, .None => 0 }
+            let path: str = match item.path.clone() { .Some(p) => p, .None => "/" }
+            v.text_untrusted("${right_u64(views, 7)}  ${path}", foreground: ink())
+        }
+    }
+    if analytics.topReferrers.len() > 0 {
+        v.text(" ", foreground: ink())
+        v.text("Top referrers", foreground: muted())
+        let n = if analytics.topReferrers.len() > 4 { 4u64 } else { analytics.topReferrers.len() }
+        for i in 0..n {
+            let item = analytics.topReferrers[i]
+            let views: u64 = match item.views { .Some(x) => x, .None => 0 }
+            let referrer: str = match item.referrer.clone() { .Some(r) => r, .None => "Direct" }
+            v.text_untrusted("${right_u64(views, 7)}  ${referrer}", foreground: ink())
+        }
+    }
+    if analytics.topCountries.len() > 0 {
+        let n = if analytics.topCountries.len() > 5 { 5u64 } else { analytics.topCountries.len() }
+        let countries = ""
+        for i in 0..n {
+            let item = analytics.topCountries[i]
+            let country: str = match item.country.clone() { .Some(c) => c, .None => "—" }
+            let views: u64 = match item.views { .Some(x) => x, .None => 0 }
+            if i > 0 { countries.push(" · ") }
+            countries.push("${country} ${views}")
+        }
+        v.text(" ", foreground: ink())
+        v.text_untrusted(countries, foreground: muted())
+    }
+}
+
+fn draw_drives(app: App, now_ns: i64, mut v: tui.View<u8>) {
+    if app.width < 74u16 {
+        v.col(width: .Fill, height: .Fill) { v =>
+            v.col(width: .Fill, height: .percent(45), background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                draw_drive_table_contents(app, mut v)
+            }
+            v.col(width: .Fill, height: .percent(55)) { v =>
+                v.col(width: .Fill, height: .fixed(6), background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                    draw_drive_detail_contents(app, now_ns, mut v)
+                }
+                v.col(width: .Fill, height: .Fill, background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                    draw_drive_files_contents(app, now_ns, mut v)
+                }
+            }
+        }
+    } else {
+        v.row(width: .Fill, height: .Fill) { v =>
+            v.col(width: .percent(40), height: .Fill, background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                draw_drive_table_contents(app, mut v)
+            }
+            v.col(width: .percent(60), height: .Fill) { v =>
+                v.col(width: .Fill, height: .fixed(6), background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                    draw_drive_detail_contents(app, now_ns, mut v)
+                }
+                v.col(width: .Fill, height: .Fill, background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+                    draw_drive_files_contents(app, now_ns, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn draw_drive_table_contents(app: App, mut v: tui.View<u8>) {
+    v.text(" Drives  ${app.drives.len()} ", foreground: muted())
+    v.scroll("drive-table", width: .Fill, height: .Fill, scrollbar: true) { v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("DRIVE", width: .Fill, foreground: muted(), bold: true)
+            v.text("STATUS", width: .fixed(9), foreground: muted(), bold: true)
+            v.text("KIND", width: .fixed(9), foreground: muted(), bold: true)
+        }
+        for i in 0..app.drives.len() {
+            let drive = app.drives[i]
+            let selected = app.drive_selected == .Some(i)
+            let row_bg = if selected { panel_active() } else { panel_color() }
+            let kind = if drive.isDefault { "default" } else { "" }
+            v.row(width: .Fill, height: .fixed(1), gap: 1, background: row_bg) { v =>
+                v.text_untrusted(drive.name, width: .Fill, foreground: ink(), bold: selected)
+                v.text_untrusted(drive.status, width: .fixed(9), foreground: muted())
+                v.text(kind, width: .fixed(9), foreground: muted())
+            }
+        }
+    }
+}
+
+fn draw_drive_detail_contents(app: App, now_ns: i64, mut v: tui.View<u8>) {
+    v.text(" Detail ", foreground: muted())
+    let .Some(i) = app.selected_drive_index() else { return }
+    let drive = app.drives[i]
+    v.text_untrusted(drive.name, foreground: accent(), bold: true)
+    let description: str = match drive.description.clone() { .Some(d) => d, .None => "No description" }
+    v.text_untrusted(description, foreground: ink())
+    let head: str = match drive.headVersionId.clone() { .Some(h) => h, .None => "—" }
+    v.text("head ${head} · updated ${relative_time(drive.updatedAt, now_ns)}", foreground: muted())
+}
+
+fn draw_drive_files_contents(app: App, now_ns: i64, mut v: tui.View<u8>) {
+    v.text(" Files  ${app.drive_files.len()} ", foreground: muted())
+    if app.drive_files.len() == 0 {
+        v.text("No files. Enter loads the selected Drive.", foreground: muted())
+        return
+    }
+    v.scroll("drive-files", width: .Fill, height: .Fill, scrollbar: true) { v =>
+        for file in app.drive_files {
+            let actor: str = match file.lastModifiedBy.clone() { .Some(a) => " · ${a}", .None => "" }
+            let size: u64 = match file.size { .Some(s) => s, .None => 0 }
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text_untrusted(file.path, width: .Fill, foreground: ink())
+                v.text(human_size(size), width: .fixed(9), foreground: muted())
+            }
+            let kind: str = match file.contentType.clone() { .Some(c) => c, .None => "file" }
+            let operation: str = match file.lastOperation.clone() { .Some(o) => o, .None => "updated" }
+            v.text_untrusted("${kind} · ${relative_time(file.updatedAt.clone(), now_ns)} · ${operation}${actor}", foreground: muted())
+            if file.etag is .Some(etag) {
+                v.text_untrusted("etag ${etag}", foreground: muted())
+            }
+        }
+    }
+}
+
+fn draw_account(app: App, mut v: tui.View<u8>) {
+    let pw = min_u16(sub_sat_u16(app.width, 4u16), 72u16)
+    let ph = min_u16(sub_sat_u16(app.height, 2u16), 16u16)
+    v.row(width: .Fill, height: .Fill, justify: .Center, align: .Center) { v =>
+        v.col(width: .fixed(pw), height: .fixed(ph), background: panel_color(), border: .Single, border_color: rule(), padding: .x(1)) { v =>
+            let .Some(profile) = app.profile.clone() else {
+                v.text("Account", foreground: muted())
+                v.text("Profile unavailable.", foreground: muted(), width: .Fill, align: .Center)
+                return
+            }
+            v.text(" Account ", foreground: muted())
+            v.text_untrusted("@${profile.username}", foreground: accent(), bold: true)
+            v.text(" ", foreground: ink())
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text("Profile", width: .fixed(12), foreground: muted())
+                v.text(if profile.enabled { "public" } else { "disabled" }, foreground: ink())
+            }
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text("New Sites", width: .fixed(12), foreground: muted())
+                v.text(if profile.addNewSitesToProfile { "added automatically" } else { "private by default" }, foreground: ink())
+            }
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text("URL", width: .fixed(12), foreground: muted())
+                v.text_untrusted(profile.url, foreground: ink())
+            }
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text("Feed", width: .fixed(12), foreground: muted())
+                v.text_untrusted(profile.feedUrl, foreground: ink())
+            }
+            v.text(" ", foreground: ink())
+            v.text("Enter or o opens your profile.", foreground: muted())
+        }
+    }
+}
+
+fn draw_status(app: App, mut v: tui.View<u8>) {
+    let message: str = match app.error { .Some(e) => e, .None => app.status }
+    let message_fg = if app.error is .Some(_) { danger() } else { muted() }
+    let shortcuts = match app.section {
+        Section.Sites => " Space select  x delete  / search  Enter inspect  r refresh  ? help ",
+        Section.Drives => " Enter files  o dashboard  r refresh  ? help ",
+        Section.Account => " Enter open  r refresh  ? help ",
+    }
+    v.row(width: .Fill, height: .fixed(1), gap: 1, background: panel_color(), padding: .x(1)) { v =>
+        v.text_untrusted(message, width: .Fill, foreground: message_fg)
+        v.text(shortcuts, foreground: muted())
+    }
+}
+
+fn key_line(mut v: tui.View<u8>, key: str, description: str) {
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text(key, width: .fixed(14), foreground: accent(), bold: true)
+        v.text(description, foreground: ink())
+    }
+}
+
+fn draw_help(app: App, mut v: tui.View<u8>) {
+    let pw = min_u16(sub_sat_u16(app.width, 4u16), 66u16)
+    let ph = min_u16(sub_sat_u16(app.height, 2u16), 23u16)
+    v.overlay("help", width: .fixed(pw), height: .fixed(ph), border: .Double, border_color: rule(), padding: .x(1), background: paper(), anchor: .Center, backdrop: false, trap_focus: false) { v =>
+        v.text("Keyboard", foreground: accent(), bold: true)
+        v.text(" ", foreground: ink())
+        key_line(mut v, "Tab / h l", "switch section")
+        key_line(mut v, "j k / ↑ ↓", "move selection")
+        key_line(mut v, "Enter", "inspect Site or Drive")
+        key_line(mut v, "/", "search Sites")
+        key_line(mut v, "Space", "toggle Site selection")
+        key_line(mut v, "A / Esc", "select all visible / clear")
+        key_line(mut v, "e", "rename selected Site")
+        key_line(mut v, "d", "duplicate selected Site")
+        key_line(mut v, "x", "delete marked Sites (confirmed)")
+        key_line(mut v, "a", "load 30-day Site analytics")
+        key_line(mut v, "o", "open selected resource")
+        key_line(mut v, "r", "refresh and clear search")
+        key_line(mut v, "g / G", "jump to first / last")
+        key_line(mut v, "?", "toggle this help")
+        key_line(mut v, "q", "quit")
+        v.text(" ", foreground: ink())
+        v.text("Press any key to close.", foreground: muted())
+    }
+}
+
+fn draw_prompt(app: App, prompt: Prompt, mut v: tui.View<u8>) {
+    let pw = min_u16(sub_sat_u16(app.width, 4u16), 68u16)
+    match prompt {
+        Prompt.Search => {
+            let ph = min_u16(sub_sat_u16(app.height, 2u16), 5u16)
+            v.overlay("prompt", width: .fixed(pw), height: .fixed(ph), border: .Double, border_color: rule(), padding: .x(1), background: paper(), anchor: .Center, backdrop: false, trap_focus: false) { v =>
+                v.text(" Search Sites ", foreground: accent(), bold: true)
+                v.text_untrusted("/ ${app.input}▏", foreground: accent())
+            }
+        },
+        Prompt.EditName => {
+            let ph = min_u16(sub_sat_u16(app.height, 2u16), 5u16)
+            v.overlay("prompt", width: .fixed(pw), height: .fixed(ph), border: .Double, border_color: rule(), padding: .x(1), background: paper(), anchor: .Center, backdrop: false, trap_focus: false) { v =>
+                v.text(" Rename Site ", foreground: accent(), bold: true)
+                v.text_untrusted("${app.input}▏", foreground: accent())
+            }
+        },
+        Prompt.ConfirmDelete { slugs } => {
+            let ph = min_u16(sub_sat_u16(app.height, 2u16), 16u16)
+            v.overlay("prompt", width: .fixed(pw), height: .fixed(ph), border: .Double, border_color: danger(), padding: .x(1), background: paper(), anchor: .Center, backdrop: false, trap_focus: false) { v =>
+                v.text(" Permanently delete Sites? ", foreground: danger(), bold: true)
+                v.text("Delete ${slugs.len()} Site(s):", foreground: danger())
+                let shown = if slugs.len() > 7 { 7u64 } else { slugs.len() }
+                for i in 0..shown {
+                    v.text_untrusted(slugs[i], foreground: danger())
+                }
+                if slugs.len() > 7 {
+                    v.text("… and ${slugs.len() - 7} more", foreground: danger())
+                }
+                v.text(" ", foreground: danger())
+                v.text("Press y to delete or n/Esc to cancel.", foreground: danger())
+            }
+        },
+    }
+}
+
+pub fn relative_time(timestamp: Option<str>, now_ns: i64) -> str {
+    let .Some(stamp) = timestamp else { return "—" }
+    let parsed: Option<std.time.Timestamp> = try {
+        let t = std.time.parse_rfc3339(stamp)?
+        let r: Option<std.time.Timestamp> = .Some(t)
+        r
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(ts) = parsed else { return first_chars(stamp, 10u64) }
+    let elapsed = now_ns - ts.ns
+    let minutes = elapsed / 60_000_000_000
+    if minutes < 1 {
+        "now"
+    } else {
+        let hours = elapsed / 3_600_000_000_000
+        if hours < 1 {
+            "${minutes}m ago"
+        } else {
+            let days = elapsed / 86_400_000_000_000
+            if days < 1 {
+                "${hours}h ago"
+            } else if days < 30 {
+                "${days}d ago"
+            } else {
+                std.time.format_civil(std.time.utc(ts), "%Y-%m-%d")
+            }
+        }
+    }
+}
+
+fn first_chars(s: str, limit: u64) -> str {
+    let out = ""
+    let count = 0u64
+    for c in s.chars() {
+        if count >= limit { break }
+        out.push_char(std.text.Char(c))
+        count += 1u64
+    }
+    out
+}
+
+pub fn human_size(bytes: u64) -> str {
+    if bytes < 1000 {
+        "${bytes} B"
+    } else if bytes < 1_000_000 {
+        scaled_size(bytes, 1000, "KB")
+    } else if bytes < 1_000_000_000 {
+        scaled_size(bytes, 1_000_000, "MB")
+    } else {
+        scaled_size(bytes, 1_000_000_000, "GB")
+    }
+}
+
+fn scaled_size(bytes: u64, unit: u64, suffix: str) -> str {
+    let whole = bytes / unit
+    let rem = bytes % unit
+    let tenths = (rem * 10u64 + unit / 2u64) / unit
+    if tenths >= 10u64 {
+        whole += 1u64
+        tenths = 0u64
+    }
+    "${whole}.${tenths} ${suffix}"
+}

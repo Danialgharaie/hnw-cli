@@ -1,0 +1,177 @@
+/// hnw: a keyboard-first terminal manager for here.now.
+namespace hnw
+
+pub const VERSION: str = "hnw 0.1.0"
+
+const HELP: str = r#"hnw 0.1.0
+A keyboard-first TUI for managing here.now
+
+Usage: hnw [OPTIONS]
+
+Options:
+      --base-url <BASE_URL>    Override the here.now API origin [default: https://here.now]
+      --credentials <PATH>     Override the credentials file
+  -h, --help                   Print help
+  -V, --version                Print version
+"#
+
+@derive(std.Eq, std.Show)
+pub enum Parsed {
+    Run { base_url: str, credentials: Option<str> },
+    Help,
+    Version,
+    Error { message: str },
+}
+
+pub fn parse_args(words: Vec<str>) -> Parsed {
+    let base_url = "https://here.now"
+    let credentials: Option<str> = .None
+    let i = 0u64
+    while i < words.len() {
+        let arg: str = words[i].clone()
+        if arg == "-h" || arg == "--help" {
+            return Parsed.Help
+        }
+        if arg == "-V" || arg == "--version" {
+            return Parsed.Version
+        }
+        if arg == "--base-url" {
+            if i + 1u64 >= words.len() {
+                return Parsed.Error { message: "a value is required for '--base-url <BASE_URL>'" }
+            }
+            i += 1u64
+            base_url = words[i].clone()
+        } else if arg.starts_with("--base-url=") {
+            base_url = arg[11..].clone()
+        } else if arg == "--credentials" {
+            if i + 1u64 >= words.len() {
+                return Parsed.Error { message: "a value is required for '--credentials <PATH>'" }
+            }
+            i += 1u64
+            credentials = .Some(words[i].clone())
+        } else if arg.starts_with("--credentials=") {
+            credentials = .Some(arg[14..].clone())
+        } else {
+            return Parsed.Error { message: "unexpected argument '${arg}'" }
+        }
+        i += 1u64
+    }
+    Parsed.Run { base_url, credentials }
+}
+
+fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+pub fn run_app(mut app: App) -> u8 needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Process,
+    terminal.HostSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let cfg: tui.RunConfig = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: true }
+    let host: terminal.Host = tui.open_host(cfg)
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("hnw: the interactive view needs a terminal")
+        return 2u8
+    }
+    let ws: terminal.Winsize = host.size()
+    let caps: terminal.Caps = terminal.caps_from_env()
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
+    rt.note_host_size(ws)
+    app.width = rt.cols
+    app.height = rt.rows
+    app.refresh()
+    let dirty = true
+    let buf: [u8; 256] = [0u8; 256]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32u64)
+    loop {
+        if !host.is_tty() { break }
+        if rt.modes.want != 0u8 {
+            if !host.apply(mut rt.modes) { break }
+        }
+        if dirty {
+            let wall = std.sys.Clock.wall().ns
+            let _ = rt.render(host.now(), |mut v| draw(app, wall, mut v))
+            if !rt.flush(mut host) { break }
+            dirty = false
+        }
+        let kd = rt.keys.deadline
+        host.sync_input_deadline(kd)
+        let wait: u64 = kd
+        let got: i64 = host.read(wait, mut buf)
+        if got < 0 { break }
+        let is_report: bool = got > 0 && host.last_read_was_report()
+        let slice: [u8] = if got > 0 { buf[0..got.to_u64()] } else { [] }
+        events.clear()
+        rt.step_host_bytes(slice, is_report, host.now(), mut events)
+        for i in 0..events.len() {
+            let ev = events[i]
+            let _ = rt.route_event(ev)
+            if ev is terminal.Event.Resize { .. } {
+                app.width = rt.cols
+                app.height = rt.rows
+                dirty = true
+            } else if ev is terminal.Event.Key { .. } {
+                app.handle_key(ev)
+                dirty = true
+                if app.should_quit { break }
+            } else {
+                dirty = true
+            }
+        }
+        if app.should_quit { break }
+    }
+    terminal.Host.close(move host).to_u8()
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        terminal.HostSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let words: Vec<str> = std.os.args()
+        match parse_args(words) {
+            Parsed.Help => write_stdout(HELP),
+            Parsed.Version => write_stdout("${VERSION}\n"),
+            Parsed.Error { message } => {
+                std.sys.Stdio.eprintln("error: ${message}\n\nFor more information, try '--help'.")
+                2u8
+            },
+            Parsed.Run { base_url, credentials } => {
+                let client: Result<HereNowClient, ApiError> = try {
+                    let c = HereNowClient.from_credentials(base_url, credentials)?
+                    let r: Result<HereNowClient, ApiError> = .Ok(c)
+                    r
+                } catch {
+                    err => .Err(err),
+                }
+                match client {
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("hnw: ${err.message}")
+                        1u8
+                    },
+                    .Ok(client) => {
+                        let app = App.new(move client)
+                        run_app(mut app)
+                    },
+                }
+            },
+        }
+    }
+}

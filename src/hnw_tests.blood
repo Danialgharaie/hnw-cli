@@ -1,0 +1,240 @@
+/// Unit tests for hnw.
+namespace hnw
+
+priv fn sample_app() -> App {
+    let client = HereNowClient { base_url: "https://here.now", api_key: "test-key" }
+    let app = App.new(move client)
+    app.sites = [
+        Site {
+            slug: "hello",
+            siteUrl: "https://hello.here.now",
+            updatedAt: .Some("2026-01-01T00:00:00Z"),
+            status: .Some("active"),
+            displayName: .Some("My Site"),
+            manifest: [
+                ManifestEntry { path: "index.html", size: 1500u64, contentType: .Some("text/html") },
+            ],
+            ..Site {}
+        },
+        Site {
+            slug: "second",
+            siteUrl: "https://second.here.now",
+            status: .Some("paused"),
+            displayName: .None,
+            ..Site {}
+        },
+    ]
+    app.site_selected = .Some(0)
+    app.drives = [
+        Drive {
+            id: "drive-1",
+            name: "Default",
+            isDefault: true,
+            status: "active",
+            description: .Some("Main drive"),
+            headVersionId: .Some("v1"),
+            dashboardUrl: .Some("https://here.now/drives/drive-1"),
+            ..Drive {}
+        },
+    ]
+    app.drive_selected = .Some(0)
+    app.profile = .Some(Profile {
+        username: "ada",
+        enabled: true,
+        addNewSitesToProfile: true,
+        url: "https://here.now/@ada",
+        feedUrl: "https://here.now/@ada/feed",
+    })
+    app
+}
+
+test "sites screen renders" {
+    let app = sample_app()
+    let ta: tui.TestApp<u8> = tui.TestApp.new<u8>(100u16, 30u16)
+    let _ = ta.draw { v => draw(app, 1_767_225_600_000_000_000i64, mut v) }
+    assert ta.contains("hnw")
+    assert ta.contains("Sites")
+    assert ta.contains("My Site")
+    assert ta.contains("hello")
+    assert ta.contains("1.5 KB")
+}
+
+test "help overlay renders" {
+    let app = sample_app()
+    app.show_help = true
+    let ta: tui.TestApp<u8> = tui.TestApp.new<u8>(100u16, 30u16)
+    let _ = ta.draw { v => draw(app, 0i64, mut v) }
+    assert ta.contains("Keyboard")
+    assert ta.contains("switch section")
+}
+
+test "sizes are human readable" {
+    assert human_size(999u64) == "999 B"
+    assert human_size(1_500u64) == "1.5 KB"
+    assert human_size(1_000_000u64) == "1.0 MB"
+}
+
+test "malformed timestamp is safe" {
+    assert relative_time(.Some("not-a-date"), 0i64) == "not-a-date"
+    assert relative_time(.None, 0i64) == "—"
+}
+
+test "section navigation wraps" {
+    let app = sample_app()
+    app.next_section()
+    assert app.section == Section.Drives
+    app.next_section()
+    assert app.section == Section.Account
+    app.next_section()
+    assert app.section == Section.Sites
+    app.previous_section()
+    assert app.section == Section.Account
+    assert SECTION_ALL.len == 3u64
+}
+
+test "site selection is restored by slug" {
+    let app = sample_app()
+    app.restore_site_selection(.Some("second"))
+    assert app.site_selected == .Some(1u64)
+}
+
+test "batch delete targets marked sites in visible order" {
+    let sites = [
+        Site { slug: "first", ..Site {} },
+        Site { slug: "second", ..Site {} },
+        Site { slug: "third", ..Site {} },
+    ]
+    let selected: Set<str> = Set.new()
+    selected.insert("first")
+    selected.insert("third")
+    let marked = deletion_targets(sites, selected, .Some(1u64))
+    assert marked.len() == 2u64
+    assert marked[0] == "first"
+    assert marked[1] == "third"
+    let empty: Set<str> = Set.new()
+    let one = deletion_targets(sites, empty, .Some(1u64))
+    assert one.len() == 1u64
+    assert one[0] == "second"
+}
+
+test "credentials are trimmed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("hnw-creds")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = "${dir}/credentials"
+        std.sys.write_text(path, "hnk_example\n")?
+        let client = HereNowClient.from_credentials("https://here.now/", .Some(path))?
+        assert client.api_key == "hnk_example"
+        assert client.base_url == "https://here.now"
+    }
+}
+
+test "site json decodes camelCase fields" {
+    let s: Site = std.json.decode<Site>("{\"slug\":\"a\",\"siteUrl\":\"u\",\"displayName\":\"Ada\",\"manifest\":[{\"path\":\"x\",\"size\":3}]}")?
+    assert s.slug == "a"
+    assert s.siteUrl == "u"
+    assert s.label() == "Ada"
+    assert s.manifest.len() == 1u64
+    assert s.manifest[0].size == 3u64
+}
+
+test "arguments parse" {
+    let words: Vec<str> = ["--base-url", "http://local", "--credentials=/tmp/c"]
+    let p = parse_args(words)
+    match p {
+        Parsed.Run { base_url, credentials } => {
+            assert base_url == "http://local"
+            assert credentials == .Some("/tmp/c")
+        },
+        _ => assert false,
+    }
+    assert parse_args(["--help"]) is Parsed.Help
+    assert parse_args(["--version"]) is Parsed.Version
+}
+
+test "drives screen renders" {
+    let app = sample_app()
+    app.section = Section.Drives
+    app.drive_files = [
+        DriveFile { path: "notes.txt", size: .Some(2048u64), contentType: .Some("text/plain"), etag: .Some("abc"), ..DriveFile {} },
+    ]
+    let ta: tui.TestApp<u8> = tui.TestApp.new<u8>(100u16, 30u16)
+    let _ = ta.draw { v => draw(app, 0i64, mut v) }
+    assert ta.contains("Drives")
+    assert ta.contains("Default")
+    assert ta.contains("Main drive")
+    assert ta.contains("notes.txt")
+    assert ta.contains("2.0 KB")
+}
+
+test "account screen renders" {
+    let app = sample_app()
+    app.section = Section.Account
+    let ta: tui.TestApp<u8> = tui.TestApp.new<u8>(100u16, 30u16)
+    let _ = ta.draw { v => draw(app, 0i64, mut v) }
+    assert ta.contains("@ada")
+    assert ta.contains("public")
+    assert ta.contains("https://here.now/@ada")
+}
+
+test "delete confirmation renders" {
+    let app = sample_app()
+    app.prompt = .Some(Prompt.ConfirmDelete { slugs: ["hello", "second"] })
+    let ta: tui.TestApp<u8> = tui.TestApp.new<u8>(100u16, 30u16)
+    let _ = ta.draw { v => draw(app, 0i64, mut v) }
+    assert ta.contains("Permanently delete Sites?")
+    assert ta.contains("Delete 2 Site(s):")
+    assert ta.contains("hello")
+    assert ta.contains("Press y to delete")
+}
+
+test "narrow layout renders" {
+    let app = sample_app()
+    let ta: tui.TestApp<u8> = tui.TestApp.new<u8>(70u16, 24u16)
+    let _ = ta.draw { v => draw(app, 0i64, mut v) }
+    assert ta.contains("My Site")
+    assert ta.contains("index.html")
+}
+
+priv fn press(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+test "keyboard navigation and selection" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let app = sample_app()
+        app.handle_key(press('j', 0u8))
+        assert app.site_selected == .Some(1u64)
+        app.handle_key(press('k', 0u8))
+        assert app.site_selected == .Some(0u64)
+        app.handle_key(press(' ', 0u8))
+        assert app.selected_sites.contains_str("hello")
+        app.handle_key(press('A', 0u8))
+        assert app.selected_sites.len() == 2u64
+        app.handle_key(press(terminal.KEY_ESCAPE, 0u8))
+        assert app.selected_sites.is_empty()
+        app.handle_key(press('/', 0u8))
+        assert app.prompt is .Some(_)
+        app.handle_key(press('*', 0u8))
+        app.handle_key(press('x', 0u8))
+        app.handle_key(press(terminal.KEY_ESCAPE, 0u8))
+        assert app.prompt is .None
+        app.handle_key(press('?', 0u8))
+        assert app.show_help
+        app.handle_key(press('z', 0u8))
+        assert !app.show_help
+        app.handle_key(press(terminal.KEY_TAB, 0u8))
+        assert app.section == Section.Drives
+        app.handle_key(press(terminal.KEY_TAB, terminal.MOD_SHIFT))
+        assert app.section == Section.Sites
+        app.handle_key(press('x', 0u8))
+        match app.prompt {
+            .Some(Prompt.ConfirmDelete { slugs }) => {
+                assert slugs.len() == 1u64
+                assert slugs[0] == "hello"
+            },
+            _ => assert false,
+        }
+    }
+}

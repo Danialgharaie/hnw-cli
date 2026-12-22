@@ -1,0 +1,13 @@
+/// The app's cobalt palette.
+namespace hnw
+
+pub fn paper() -> tui.Color { tui.Color.rgb(10, 15, 24) }
+pub fn panel_color() -> tui.Color { tui.Color.rgb(16, 24, 38) }
+pub fn panel_active() -> tui.Color { tui.Color.rgb(24, 36, 56) }
+pub fn ink() -> tui.Color { tui.Color.rgb(226, 232, 240) }
+pub fn muted() -> tui.Color { tui.Color.rgb(128, 145, 168) }
+pub fn rule() -> tui.Color { tui.Color.rgb(48, 65, 88) }
+pub fn accent() -> tui.Color { tui.Color.rgb(83, 146, 255) }
+pub fn success() -> tui.Color { tui.Color.rgb(69, 196, 140) }
+pub fn warning() -> tui.Color { tui.Color.rgb(244, 187, 89) }
+pub fn danger() -> tui.Color { tui.Color.rgb(244, 104, 116) }

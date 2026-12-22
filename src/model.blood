@@ -1,0 +1,126 @@
+/// API response types for here.now, shaped like the JSON the service returns.
+namespace hnw
+
+@derive(std.Json, std.Eq)
+pub struct Site {
+    pub slug: str = ""
+    pub siteUrl: str = ""
+    pub updatedAt: Option<str> = .None
+    pub expiresAt: Option<str> = .None
+    pub status: Option<str> = .None
+    pub currentVersionId: Option<str> = .None
+    pub pendingVersionId: Option<str> = .None
+    pub displayName: Option<str> = .None
+    pub displayDescription: Option<str> = .None
+    pub manifest: Vec<ManifestEntry> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct ManifestEntry {
+    pub path: str = ""
+    pub size: u64 = 0
+    pub contentType: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct SitesResponse {
+    pub publishes: Vec<Site> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct SearchResult {
+    pub slug: str = ""
+    pub siteUrl: str = ""
+    pub primaryUrl: Option<str> = .None
+    pub displayName: Option<str> = .None
+    pub updatedAt: Option<str> = .None
+    pub matchedPaths: Vec<str> = []
+    pub snippet: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct SearchResponse {
+    pub results: Vec<SearchResult> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct Drive {
+    pub id: str = ""
+    pub name: str = ""
+    pub isDefault: bool = false
+    pub description: Option<str> = .None
+    pub status: str = ""
+    pub headVersionId: Option<str> = .None
+    pub dashboardUrl: Option<str> = .None
+    pub updatedAt: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct DrivesResponse {
+    pub drives: Vec<Drive> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct DriveFile {
+    pub path: str = ""
+    pub size: Option<u64> = .None
+    pub etag: Option<str> = .None
+    pub contentType: Option<str> = .None
+    pub updatedAt: Option<str> = .None
+    pub lastModifiedBy: Option<str> = .None
+    pub lastOperation: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct DriveFilesResponse {
+    pub files: Vec<DriveFile> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct Profile {
+    pub username: str = ""
+    pub enabled: bool = false
+    pub addNewSitesToProfile: bool = false
+    pub url: str = ""
+    pub feedUrl: str = ""
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub struct AnalyticsTotals {
+    pub allTimeViews: Option<u64> = .None
+    pub rangeViews: Option<u64> = .None
+    pub rangeVisitors: Option<u64> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct MetricRow {
+    pub path: Option<str> = .None
+    pub referrer: Option<str> = .None
+    pub country: Option<str> = .None
+    pub views: Option<u64> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct Analytics {
+    pub range: str = ""
+    pub lastEventAt: Option<str> = .None
+    pub totals: AnalyticsTotals = AnalyticsTotals {}
+    pub topPaths: Vec<MetricRow> = []
+    pub topReferrers: Vec<MetricRow> = []
+    pub topCountries: Vec<MetricRow> = []
+}
+
+/// Human-facing label for a Site: its display name when set, otherwise its slug.
+pub fn Site.label(s: Site) -> str {
+    match s.displayName {
+        .Some(name) => name.clone(),
+        .None => s.slug.clone(),
+    }
+}
+
+/// Columns accepted by the metadata PATCH body (snake-free JSON names).
+@derive(std.Json, std.Eq)
+pub struct MetadataPatch {
+    pub displayName: Option<str> = .None
+    pub displayDescription: Option<str> = .None
+}

@@ -4,16 +4,18 @@
 
 ## Install
 
+Requires Blood 0.0.19+ and Clang 16+.
+
 ```bash
-cargo install --path .
-hnw
+blood build hnw.main -o hnw
+./hnw
 ```
 
 Authentication is resolved in this order:
 
 1. `HERENOW_API_KEY`
-2. `~/.herenow/credentials`
-3. A file passed with `hnw --credentials <path>`
+2. A file passed with `hnw --credentials <path>`
+3. `~/.herenow/credentials`
 
 ## What it manages
 
@@ -32,7 +34,7 @@ Press `?` in the app for the complete keyboard map. The common keys are `Tab` to
 ## Development
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+blood test
+blood check
+blood lint
 ```

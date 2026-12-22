@@ -1,0 +1,249 @@
+/// The here.now HTTP client and credential loading.
+namespace hnw
+
+@derive(std.Eq, std.Show)
+pub struct ApiError {
+    pub message: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct HereNowClient {
+    pub base_url: str = ""
+    pub api_key: str = ""
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let n = s.len()
+    let end = loop (i: u64 = n) {
+        if i == 0 { break 0 }
+        if s.byte(i - 1) == '/' { continue(i - 1) } else { break i }
+    }
+    if end == n { s.clone() } else { s[0..end].clone() }
+}
+
+fn default_credentials_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => .Some("${home}/.herenow/credentials"),
+        .None => .None,
+    }
+}
+
+fn read_credentials_file(path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { ApiError } {
+    let chosen: Option<str> = match path {
+        .Some(p) => .Some(p.clone()),
+        .None => default_credentials_path(),
+    }
+    let file_path: str = match chosen {
+        .Some(p) => p,
+        .None => fail ApiError { message: "no home directory; pass --credentials or HERENOW_API_KEY" },
+    }
+    try {
+        std.sys.Fs.read_text(file_path)?
+    } catch {
+        _ => fail ApiError { message: "could not read ${file_path}" },
+    }
+}
+
+pub fn HereNowClient.from_credentials(base_url: str, path: Option<str>) -> HereNowClient needs { std.sys.Env, std.sys.Fs } fails { ApiError } {
+    let raw_key: str = match std.sys.Env.var("HERENOW_API_KEY") {
+        .Some(k) => k,
+        .None => read_credentials_file(path)?,
+    }
+    let api_key = raw_key.trim().clone()
+    if api_key.len() == 0 {
+        fail ApiError { message: "here.now API key is empty" }
+    }
+    HereNowClient {
+        base_url: trim_trailing_slashes(base_url),
+        api_key,
+    }
+}
+
+fn status_reason(code: u16) -> str {
+    match code {
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        408u16 => "Request Timeout",
+        409u16 => "Conflict",
+        422u16 => "Unprocessable Entity",
+        429u16 => "Too Many Requests",
+        500u16 => "Internal Server Error",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        _ => "request failed",
+    }
+}
+
+fn parse_error_message(body: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try {
+        let v = std.json.Value.parse(body)?
+        let out: Option<std.json.Value> = .Some(v)
+        out
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = parsed else { return .None }
+    let first: Option<str> = try {
+        v.get("message")?.as_str()
+    } catch {
+        NotFound {} => .None,
+    }
+    if first is .Some(text) { return .Some(text) }
+    try {
+        v.get("error")?.as_str()
+    } catch {
+        NotFound {} => .None,
+    }
+}
+
+fn client_error_message(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { kind, .. } => "request failed: ${std.text.show(kind)}",
+        http.ClientError.Response { status, kind, .. } => "here.now returned ${status}: ${std.text.show(kind)}",
+    }
+}
+
+fn response_error_message(resp: http.ClientResponse) -> str {
+    let status = resp.status
+    let fallback = status_reason(status)
+    let body: str = std.text.from_utf8_lossy(resp.bytes())
+    let message = parse_error_message(body) ?? fallback
+    if status == 401 {
+        "authentication failed; check ~/.herenow/credentials"
+    } else {
+        "here.now returned ${status}: ${message}"
+    }
+}
+
+fn send(c: HereNowClient, move req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { ApiError } {
+    let authorized = try { req.with_bearer(c.api_key)? } catch {
+        _ => fail ApiError { message: "invalid API key header" },
+    }
+    let with_ua = try { authorized.with_header("User-Agent", "hnw/0.1.0")? } catch {
+        _ => fail ApiError { message: "invalid User-Agent header" },
+    }
+    let with_client = try { with_ua.with_header("X-HereNow-Client", "hnw/tui")? } catch {
+        _ => fail ApiError { message: "invalid client header" },
+    }
+    let resp: http.ClientResponse = try { http.Client.execute(with_client)? } catch {
+        err => fail ApiError { message: client_error_message(err) },
+    }
+    if resp.is_ok() { return resp }
+    fail ApiError { message: response_error_message(resp) }
+}
+
+fn request<T: std.Json>(c: HereNowClient, move req: http.ClientRequest) -> T needs { http.Client } fails { ApiError } {
+    let resp = send(c, move req)?
+    try {
+        resp.json<T>()?
+    } catch {
+        _ => fail ApiError { message: "invalid here.now response" },
+    }
+}
+
+pub fn HereNowClient.sites(c: HereNowClient) -> Vec<Site> needs { http.Client } fails { ApiError } {
+    let req = http.ClientRequest.get("${c.base_url}/api/v1/publishes")
+    let resp: SitesResponse = request<SitesResponse>(c, move req)?
+    resp.publishes
+}
+
+pub fn HereNowClient.sites_with_details(c: HereNowClient) -> (Vec<Site>, Vec<str>) needs { http.Client } fails { ApiError } {
+    let summaries = c.sites()?
+    let sites: Vec<Site> = Vec.with_capacity<Site>(summaries.len())
+    let failures: Vec<str> = []
+    for summary in move summaries {
+        let slug: str = summary.slug.clone()
+        let detail: Result<Site, ApiError> = try {
+            let site = c.site(slug)?
+            let out: Result<Site, ApiError> = .Ok(site)
+            out
+        } catch {
+            err => .Err(err),
+        }
+        match detail {
+            .Ok(site) => sites.push(site),
+            .Err(err) => {
+                failures.push("${slug}: ${err.message}")
+                sites.push(summary)
+            },
+        }
+    }
+    (sites, failures)
+}
+
+pub fn HereNowClient.site(c: HereNowClient, slug: str) -> Site needs { http.Client } fails { ApiError } {
+    let req = http.ClientRequest.get("${c.base_url}/api/v1/publish/${slug}")
+    request<Site>(c, move req)?
+}
+
+pub fn HereNowClient.search(c: HereNowClient, query: str) -> Vec<Site> needs { http.Client } fails { ApiError } {
+    let encoded = ""
+    std.url.encode_component(mut encoded, query)
+    let req = http.ClientRequest.get("${c.base_url}/api/v1/publishes/search?q=${encoded}&limit=100")
+    let resp: SearchResponse = request<SearchResponse>(c, move req)?
+    let sites: Vec<Site> = Vec.with_capacity<Site>(resp.results.len())
+    for item in move resp.results {
+        let manifest: Vec<ManifestEntry> = []
+        for path in move item.matchedPaths {
+            manifest.push(ManifestEntry { path, size: 0, contentType: .None })
+        }
+        let site_url: str = match item.primaryUrl {
+            .Some(primary) => primary,
+            .None => item.siteUrl,
+        }
+        sites.push(Site {
+            slug: item.slug,
+            siteUrl: site_url,
+            updatedAt: item.updatedAt,
+            displayName: item.displayName,
+            displayDescription: item.snippet,
+            manifest,
+            ..Site {}
+        })
+    }
+    sites
+}
+
+pub fn HereNowClient.patch_metadata(c: HereNowClient, slug: str, name: str, description: Option<str>) -> () needs { http.Client } fails { ApiError } {
+    let body = "{\"displayName\":"
+    body.push(std.json.encode(name))
+    if description is .Some(text) {
+        body.push(",\"displayDescription\":")
+        body.push(std.json.encode(text))
+    }
+    body.push("}")
+    let req = http.ClientRequest.patch("${c.base_url}/api/v1/publish/${slug}/metadata").with_json_body(body)
+    let _: std.json.Value = request<std.json.Value>(c, move req)?
+}
+
+pub fn HereNowClient.duplicate(c: HereNowClient, slug: str) -> Site needs { http.Client } fails { ApiError } {
+    let req = http.ClientRequest.post("${c.base_url}/api/v1/publish/${slug}/duplicate").with_json_body("{}")
+    request<Site>(c, move req)?
+}
+
+pub fn HereNowClient.delete_site(c: HereNowClient, slug: str) -> () needs { http.Client } fails { ApiError } {
+    let _ = send(c, move http.ClientRequest.delete("${c.base_url}/api/v1/publish/${slug}"))?
+}
+
+pub fn HereNowClient.analytics(c: HereNowClient, slug: str, range: str) -> Analytics needs { http.Client } fails { ApiError } {
+    let req = http.ClientRequest.get("${c.base_url}/api/v1/publishes/${slug}/analytics?range=${range}")
+    request<Analytics>(c, move req)?
+}
+
+pub fn HereNowClient.drives(c: HereNowClient) -> DrivesResponse needs { http.Client } fails { ApiError } {
+    request<DrivesResponse>(c, move http.ClientRequest.get("${c.base_url}/api/v1/drives"))?
+}
+
+pub fn HereNowClient.drive_files(c: HereNowClient, drive_id: str) -> Vec<DriveFile> needs { http.Client } fails { ApiError } {
+    let req = http.ClientRequest.get("${c.base_url}/api/v1/drives/${drive_id}/files?prefix=")
+    let resp: DriveFilesResponse = request<DriveFilesResponse>(c, move req)?
+    resp.files
+}
+
+pub fn HereNowClient.profile(c: HereNowClient) -> Profile needs { http.Client } fails { ApiError } {
+    request<Profile>(c, move http.ClientRequest.get("${c.base_url}/api/v1/profile"))?
+}

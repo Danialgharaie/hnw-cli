@@ -1,0 +1,639 @@
+/// Application state and keyboard-driven actions.
+namespace hnw
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Section {
+    Sites,
+    Drives,
+    Account,
+}
+
+pub const SECTION_ALL: [Section; 3] = [Section.Sites, Section.Drives, Section.Account]
+
+pub fn Section.label(s: Section) -> str {
+    match s {
+        Section.Sites => "Sites",
+        Section.Drives => "Drives",
+        Section.Account => "Account",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum Prompt {
+    Search,
+    EditName,
+    ConfirmDelete { slugs: Vec<str> },
+}
+
+pub struct App {
+    pub client: HereNowClient,
+    pub section: Section,
+    pub sites: Vec<Site>,
+    pub site_selected: Option<u64>,
+    pub selected_sites: Set<str>,
+    pub site_detail: Option<Site>,
+    pub analytics: Option<Analytics>,
+    pub drives: Vec<Drive>,
+    pub drive_selected: Option<u64>,
+    pub drive_files: Vec<DriveFile>,
+    pub profile: Option<Profile>,
+    pub prompt: Option<Prompt>,
+    pub input: str,
+    pub status: str,
+    pub error: Option<str>,
+    pub show_help: bool,
+    pub should_quit: bool,
+    pub width: u16,
+    pub height: u16,
+}
+
+pub fn App.new(move client: HereNowClient) -> App {
+    App {
+        client,
+        section: Section.Sites,
+        sites: [],
+        site_selected: .Some(0),
+        selected_sites: Set.new(),
+        site_detail: .None,
+        analytics: .None,
+        drives: [],
+        drive_selected: .Some(0),
+        drive_files: [],
+        profile: .None,
+        prompt: .None,
+        input: "",
+        status: "Connecting…",
+        error: .None,
+        show_help: false,
+        should_quit: false,
+        width: 80u16,
+        height: 24u16,
+    }
+}
+
+pub fn App.selected_site_index(a: App) -> Option<u64> {
+    match a.site_selected {
+        .Some(i) => if i < a.sites.len() { .Some(i) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn App.selected_drive_index(a: App) -> Option<u64> {
+    match a.drive_selected {
+        .Some(i) => if i < a.drives.len() { .Some(i) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn App.selected_site_slug(a: App) -> Option<str> {
+    match a.selected_site_index() {
+        .Some(i) => .Some(a.sites[i].slug.clone()),
+        .None => .None,
+    }
+}
+
+pub fn App.refresh(mut a: App) needs { http.Client } {
+    a.status = "Refreshing…"
+    a.error = .None
+    let selected_slug: Option<str> = a.selected_site_slug()
+
+    let sites_result: Result<(Vec<Site>, Vec<str>), ApiError> = try {
+        let out = a.client.sites_with_details()?
+        let r: Result<(Vec<Site>, Vec<str>), ApiError> = .Ok(out)
+        r
+    } catch {
+        err => .Err(err),
+    }
+    let drives_result: Result<DrivesResponse, ApiError> = try {
+        let out = a.client.drives()?
+        let r: Result<DrivesResponse, ApiError> = .Ok(out)
+        r
+    } catch {
+        err => .Err(err),
+    }
+    let profile_result: Result<Profile, ApiError> = try {
+        let out = a.client.profile()?
+        let r: Result<Profile, ApiError> = .Ok(out)
+        r
+    } catch {
+        err => .Err(err),
+    }
+
+    match sites_result {
+        .Ok((sites, failures)) => {
+            a.sites = sites
+            let kept: Set<str> = Set.new()
+            for slug in a.selected_sites.items_view() {
+                let exists = for site in a.sites {
+                    if site.slug == slug { break true }
+                } else { false }
+                if exists { kept.insert(slug.clone()) }
+            }
+            a.selected_sites = kept
+            a.restore_site_selection(selected_slug)
+            if failures.len() > 0 {
+                a.error = .Some("${failures.len()} Site detail request(s) failed; summaries retained")
+            }
+        },
+        .Err(err) => a.error = .Some(err.message),
+    }
+    match drives_result {
+        .Ok(response) => {
+            a.drives = response.drives
+            a.clamp_drive_selection()
+        },
+        .Err(err) => a.error = .Some(err.message),
+    }
+    match profile_result {
+        .Ok(profile) => a.profile = .Some(profile),
+        .Err(err) => a.error = .Some(err.message),
+    }
+
+    let files = 0u64
+    for site in a.sites { files += site.manifest.len() }
+    a.site_detail = match a.selected_site_index() {
+        .Some(i) => .Some(a.sites[i].clone()),
+        .None => .None,
+    }
+    a.analytics = .None
+    a.status = "${a.sites.len()} Sites · ${files} files loaded · ${a.drives.len()} Drives"
+}
+
+pub fn App.handle_key(mut a: App, ev: terminal.Event) needs { http.Client, std.sys.Process } {
+    let .Some(key) = key_of(ev) else { return }
+    let (code, mods) = key
+    if a.show_help {
+        a.show_help = false
+        return
+    }
+    if a.prompt is .Some(_) {
+        a.handle_prompt_key(code, mods)
+        return
+    }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    if code == 'q' {
+        a.should_quit = true
+    } else if code == 'c' && ctrl {
+        a.should_quit = true
+    } else if code == '?' {
+        a.show_help = true
+    } else if (code == terminal.KEY_TAB && shift) || code == 'h' || code == terminal.KEY_LEFT {
+        a.previous_section()
+    } else if code == terminal.KEY_TAB || code == 'l' || code == terminal.KEY_RIGHT {
+        a.next_section()
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        a.move_selection(1i64)
+    } else if code == 'k' || code == terminal.KEY_UP {
+        a.move_selection(-1i64)
+    } else if code == 'g' || code == terminal.KEY_HOME {
+        a.select_edge(false)
+    } else if code == 'G' || code == terminal.KEY_END {
+        a.select_edge(true)
+    } else if code == 'r' {
+        a.refresh()
+    } else if code == ' ' && a.section == Section.Sites {
+        a.toggle_selected_site()
+    } else if code == 'A' && a.section == Section.Sites {
+        a.select_all_sites()
+    } else if code == terminal.KEY_ESCAPE && a.section == Section.Sites {
+        a.selected_sites.clear()
+        a.status = "Selection cleared"
+    } else if code == '/' && a.section == Section.Sites {
+        a.prompt = .Some(Prompt.Search)
+        a.input.clear()
+    } else if code == terminal.KEY_ENTER {
+        a.inspect_selected()
+    } else if code == 'o' {
+        a.open_selected()
+    } else if code == 'e' && a.section == Section.Sites {
+        a.begin_edit()
+    } else if code == 'd' && a.section == Section.Sites {
+        a.duplicate_selected()
+    } else if code == 'x' && a.section == Section.Sites {
+        a.begin_delete()
+    } else if code == 'a' && a.section == Section.Sites {
+        a.load_analytics()
+    }
+}
+
+fn key_of(ev: terminal.Event) -> Option<(u32, u8)> {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => if kind == terminal.KEY_PRESS { .Some((code, mods)) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn App.handle_prompt_key(mut a: App, code: u32, mods: u8) needs { http.Client } {
+    let prompt: Prompt = match a.prompt.clone() {
+        .Some(p) => p,
+        .None => return,
+    }
+    match prompt {
+        Prompt.ConfirmDelete { slugs } => a.handle_confirm_key(code, slugs),
+        Prompt.Search => a.handle_text_prompt_key(code, mods, true),
+        Prompt.EditName => a.handle_text_prompt_key(code, mods, false),
+    }
+}
+
+fn App.handle_confirm_key(mut a: App, code: u32, slugs: Vec<str>) needs { http.Client } {
+    if code == 'y' {
+        a.prompt = .None
+        let total = slugs.len()
+        let deleted = 0u64
+        let failures: Vec<str> = []
+        let number = 1u64
+        for idx in 0..slugs.len() {
+            let slug = slugs[idx].clone()
+            a.status = "Deleting ${slug}… (${number}/${total})"
+            let result: Result<(), ApiError> = try {
+                let _ = a.client.delete_site(slug)?
+                let r: Result<(), ApiError> = .Ok(())
+                r
+            } catch {
+                err => .Err(err),
+            }
+            match result {
+                .Ok(()) => {
+                    deleted += 1
+                    a.selected_sites.remove(slug)
+                },
+                .Err(err) => failures.push("${slug}: ${err.message}"),
+            }
+            number += 1
+        }
+        a.site_detail = .None
+        a.analytics = .None
+        a.refresh()
+        if failures.is_empty() {
+            a.status = "Deleted ${deleted} Site(s)"
+        } else {
+            a.error = .Some("Deleted ${deleted}/${total}; failed: ${std.text.join(failures, " · ")}")
+        }
+    } else if code == terminal.KEY_ESCAPE || code == 'n' {
+        a.prompt = .None
+    }
+}
+
+fn App.handle_text_prompt_key(mut a: App, code: u32, mods: u8, is_search: bool) needs { http.Client } {
+    if code == terminal.KEY_ESCAPE {
+        a.prompt = .None
+        a.input.clear()
+    } else if code == terminal.KEY_ENTER {
+        let input = a.input.trim().clone()
+        a.prompt = .None
+        a.input.clear()
+        if input.len() == 0 { return }
+        if is_search {
+            a.search(input)
+        } else {
+            a.save_name(input)
+        }
+    } else if code == terminal.KEY_BACKSPACE {
+        let current = a.input.clone()
+        let cut = loop (i: u64 = current.len()) {
+            if i == 0 { break 0 }
+            if current.is_char_boundary(i - 1) { break i - 1 }
+            continue(i - 1)
+        }
+        a.input = current[0..cut].clone()
+    } else if code >= 0x20 && code != 0x7F && code < 0x110000
+        && (code < 0xD800 || code > 0xDFFF)
+        && (code < 0xE000 || code > 0xF8FF)
+        && (mods & terminal.MOD_CTRL) == 0
+        && (mods & terminal.MOD_ALT) == 0
+    {
+        a.input.push_char(std.text.Char(code))
+    }
+}
+
+pub fn App.search(mut a: App, query: str) needs { http.Client } {
+    a.status = "Searching for ${query}…"
+    let result: Result<Vec<Site>, ApiError> = try {
+        let out = a.client.search(query)?
+        let r: Result<Vec<Site>, ApiError> = .Ok(out)
+        r
+    } catch {
+        err => .Err(err),
+    }
+    match result {
+        .Ok(sites) => {
+            a.sites = sites
+            a.selected_sites.clear()
+            a.site_selected = if a.sites.len() > 0 { .Some(0) } else { .None }
+            a.site_detail = .None
+            a.analytics = .None
+            a.status = "${a.sites.len()} matches for “${query}” · r clears"
+        },
+        .Err(err) => a.error = .Some(err.message),
+    }
+}
+
+pub fn App.save_name(mut a: App, name: str) needs { http.Client } {
+    let .Some(slug) = a.selected_site_slug() else { return }
+    a.status = "Updating ${slug}…"
+    let result: Result<(), ApiError> = try {
+        let _ = a.client.patch_metadata(slug, name, .None)?
+        let r: Result<(), ApiError> = .Ok(())
+        r
+    } catch {
+        err => .Err(err),
+    }
+    match result {
+        .Ok(()) => {
+            a.status = "Renamed ${slug}"
+            a.refresh()
+            a.load_site_detail(slug)
+        },
+        .Err(err) => a.error = .Some(err.message),
+    }
+}
+
+pub fn App.inspect_selected(mut a: App) needs { http.Client, std.sys.Process } {
+    match a.section {
+        Section.Sites => {
+            if a.selected_site_slug() is .Some(slug) { a.load_site_detail(slug) }
+        },
+        Section.Drives => {
+            let selected: Option<(str, str)> = match a.selected_drive_index() {
+                .Some(i) => .Some((a.drives[i].id.clone(), a.drives[i].name.clone())),
+                .None => .None,
+            }
+            let .Some((drive_id, drive_name)) = selected else { return }
+            a.status = "Loading ${drive_name}…"
+            let result: Result<Vec<DriveFile>, ApiError> = try {
+                let out = a.client.drive_files(drive_id)?
+                let r: Result<Vec<DriveFile>, ApiError> = .Ok(out)
+                r
+            } catch {
+                err => .Err(err),
+            }
+            match result {
+                .Ok(files) => {
+                    a.drive_files = files
+                    a.status = "${drive_name} · ${a.drive_files.len()} files"
+                },
+                .Err(err) => a.error = .Some(err.message),
+            }
+        },
+        Section.Account => {
+            let url: Option<str> = match a.profile {
+                .Some(profile) => .Some(profile.url.clone()),
+                .None => .None,
+            }
+            if url is .Some(target) { let _ = open_url(target) }
+        },
+    }
+}
+
+pub fn App.load_site_detail(mut a: App, slug: str) needs { http.Client } {
+    a.status = "Loading ${slug}…"
+    let result: Result<Site, ApiError> = try {
+        let out = a.client.site(slug)?
+        let r: Result<Site, ApiError> = .Ok(out)
+        r
+    } catch {
+        err => .Err(err),
+    }
+    match result {
+        .Ok(site) => {
+            a.status = "${site.manifest.len()} files · Enter refreshes detail"
+            a.site_detail = .Some(site)
+            a.analytics = .None
+        },
+        .Err(err) => a.error = .Some(err.message),
+    }
+}
+
+pub fn App.duplicate_selected(mut a: App) needs { http.Client } {
+    let .Some(slug) = a.selected_site_slug() else { return }
+    a.status = "Duplicating ${slug}…"
+    let result: Result<Site, ApiError> = try {
+        let out = a.client.duplicate(slug)?
+        let r: Result<Site, ApiError> = .Ok(out)
+        r
+    } catch {
+        err => .Err(err),
+    }
+    match result {
+        .Ok(site) => {
+            a.status = "Duplicated as ${site.slug}"
+            a.refresh()
+        },
+        .Err(err) => a.error = .Some(err.message),
+    }
+}
+
+pub fn App.load_analytics(mut a: App) needs { http.Client } {
+    let .Some(slug) = a.selected_site_slug() else { return }
+    a.status = "Loading 30-day analytics for ${slug}…"
+    let result: Result<Analytics, ApiError> = try {
+        let out = a.client.analytics(slug, "30d")?
+        let r: Result<Analytics, ApiError> = .Ok(out)
+        r
+    } catch {
+        err => .Err(err),
+    }
+    match result {
+        .Ok(analytics) => {
+            a.analytics = .Some(analytics)
+            a.status = "30-day analytics loaded"
+        },
+        .Err(err) => a.error = .Some(err.message),
+    }
+}
+
+fn App.begin_edit(mut a: App) {
+    if a.selected_site_index() is .Some(i) {
+        a.input = a.sites[i].label()
+        a.prompt = .Some(Prompt.EditName)
+    }
+}
+
+fn App.begin_delete(mut a: App) {
+    let slugs = deletion_targets(a.sites.view_of(), a.selected_sites, a.site_selected)
+    if slugs.len() > 0 {
+        a.prompt = .Some(Prompt.ConfirmDelete { slugs })
+    }
+}
+
+fn App.toggle_selected_site(mut a: App) {
+    let .Some(slug) = a.selected_site_slug() else { return }
+    if !a.selected_sites.insert(slug.clone()) {
+        a.selected_sites.remove(slug)
+    }
+    a.status = "${a.selected_sites.len()} Site(s) selected"
+}
+
+fn App.select_all_sites(mut a: App) {
+    let slugs: Vec<str> = Vec.with_capacity<str>(a.sites.len())
+    for site in a.sites { slugs.push(site.slug.clone()) }
+    for slug in move slugs { a.selected_sites.insert(slug) }
+    a.status = "${a.selected_sites.len()} Site(s) selected"
+}
+
+fn App.open_selected(mut a: App) needs { std.sys.Process } {
+    let target: Option<str> = match a.section {
+        Section.Sites => match a.selected_site_index() {
+            .Some(i) => .Some(a.sites[i].siteUrl.clone()),
+            .None => .None,
+        },
+        Section.Drives => match a.selected_drive_index() {
+            .Some(i) => a.drives[i].dashboardUrl.clone(),
+            .None => .None,
+        },
+        Section.Account => match a.profile {
+            .Some(profile) => .Some(profile.url.clone()),
+            .None => .None,
+        },
+    }
+    if target is .Some(url) {
+        if open_url(url) {
+            a.status = "Opened ${url}"
+        } else {
+            a.error = .Some("could not open URL: unable to launch browser")
+        }
+    }
+}
+
+fn App.next_section(mut a: App) {
+    a.section = match a.section {
+        Section.Sites => Section.Drives,
+        Section.Drives => Section.Account,
+        Section.Account => Section.Sites,
+    }
+}
+
+fn App.previous_section(mut a: App) {
+    a.section = match a.section {
+        Section.Sites => Section.Account,
+        Section.Drives => Section.Sites,
+        Section.Account => Section.Drives,
+    }
+}
+
+fn App.move_selection(mut a: App, delta: i64) {
+    let len: u64 = match a.section {
+        Section.Sites => a.sites.len(),
+        Section.Drives => a.drives.len(),
+        Section.Account => return,
+    }
+    if len == 0 {
+        match a.section {
+            Section.Sites => a.site_selected = .None,
+            Section.Drives => a.drive_selected = .None,
+            Section.Account => (),
+        }
+        return
+    }
+    let current: i64 = match a.section {
+        Section.Sites => match a.site_selected { .Some(i) => i.to_i64(), .None => 0 },
+        Section.Drives => match a.drive_selected { .Some(i) => i.to_i64(), .None => 0 },
+        Section.Account => 0,
+    }
+    let next = current + delta
+    let max = len.to_i64() - 1
+    let clamped: i64 = if next < 0 { 0 } else if next > max { max } else { next }
+    match a.section {
+        Section.Sites => a.site_selected = .Some(clamped.to_u64()),
+        Section.Drives => a.drive_selected = .Some(clamped.to_u64()),
+        Section.Account => (),
+    }
+}
+
+fn App.select_edge(mut a: App, end: bool) {
+    let len: u64 = match a.section {
+        Section.Sites => a.sites.len(),
+        Section.Drives => a.drives.len(),
+        Section.Account => return,
+    }
+    let selected: Option<u64> = if len > 0 { .Some(if end { len - 1 } else { 0 }) } else { .None }
+    match a.section {
+        Section.Sites => a.site_selected = selected,
+        Section.Drives => a.drive_selected = selected,
+        Section.Account => (),
+    }
+}
+
+fn App.clamp_site_selection(mut a: App) {
+    if a.sites.len() == 0 {
+        a.site_selected = .None
+        return
+    }
+    let max = a.sites.len() - 1
+    let selected = match a.site_selected { .Some(i) => if i > max { max } else { i }, .None => 0 }
+    a.site_selected = .Some(selected)
+}
+
+fn App.restore_site_selection(mut a: App, slug: Option<str>) {
+    let found: Option<u64> = match slug {
+        .Some(want) => for i in 0..a.sites.len() {
+            if a.sites[i].slug == want { break .Some(i) }
+        } else { .None },
+        .None => .None,
+    }
+    match found {
+        .Some(index) => a.site_selected = .Some(index),
+        .None => a.clamp_site_selection(),
+    }
+}
+
+fn App.clamp_drive_selection(mut a: App) {
+    if a.drives.len() == 0 {
+        a.drive_selected = .None
+        return
+    }
+    let max = a.drives.len() - 1
+    let selected = match a.drive_selected { .Some(i) => if i > max { max } else { i }, .None => 0 }
+    a.drive_selected = .Some(selected)
+}
+
+pub fn deletion_targets(sites: [Site], selected: Set<str>, active_index: Option<u64>) -> Vec<str> {
+    if selected.is_empty() {
+        return match active_index {
+            .Some(index) => if index < sites.len() { [sites[index].slug.clone()] } else { [] },
+            .None => [],
+        }
+    }
+    let slugs: Vec<str> = []
+    for site in sites {
+        if selected.contains_str(site.slug) {
+            slugs.push(site.slug.clone())
+        }
+    }
+    slugs
+}
+
+fn spawn_open(program: str, url: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, url)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+pub fn open_url(url: str) -> bool needs { std.sys.Process } {
+    match std.os.target() {
+        .Linux => spawn_open("xdg-open", url),
+        .MacOs => spawn_open("open", url),
+        .Windows => {
+            let cmd = std.sys.command("cmd")
+            std.sys.arg(mut cmd, "/C")
+            std.sys.arg(mut cmd, "start")
+            std.sys.arg(mut cmd, "")
+            std.sys.arg(mut cmd, url)
+            try {
+                let _ = std.sys.Process.run(cmd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                std.sys.Nonzero { .. } => false,
+            }
+        },
+        .Wasm => false,
+    }
+}
