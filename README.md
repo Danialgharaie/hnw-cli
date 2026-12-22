@@ -2,6 +2,8 @@
 
 `hnw` is a keyboard-first terminal manager for [here.now](https://here.now). It reads the same API key as the official scripts and never displays or stores a second copy of it.
 
+Built with [Blood](https://github.com/anomalyco/blood) 🩸
+
 ## Install
 
 Requires Blood 0.0.19+ and Clang 16+.
